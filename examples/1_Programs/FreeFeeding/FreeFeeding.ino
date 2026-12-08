@@ -18,6 +18,8 @@ FED4 fed4;
 
 void setup()
 {
+  fed4.vitalIntervalSeconds = 300;
+  fed4.logGasPressure = true;
   fed4.begin("FreeFeeding");
 }
 
