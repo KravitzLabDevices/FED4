@@ -17,9 +17,16 @@ void IRAM_ATTR FED4::onButton3WakeUp()
 
 bool FED4::initializeButtons()
 {
-  // Configure BUTTON_1, BUTTON_2, and BUTTON_3 as inputs with internal pulldown
+  // GPIO 39 (top button) is ESP32-S3 MTCK. USB-JTAG can hold it high and make
+  // every "which button" read look like button 3. Release the pin to GPIO first.
+  // Level interrupts are wakeup-only here: gpio_config must not arm HIGH_LEVEL
+  // with no ISR, or a high pin stays latched and buttons look stuck.
+  gpio_reset_pin((gpio_num_t)BUTTON_1);
+  gpio_reset_pin((gpio_num_t)BUTTON_2);
+  gpio_reset_pin((gpio_num_t)BUTTON_3);
+
   gpio_config_t io_conf = {};
-  io_conf.intr_type = GPIO_INTR_HIGH_LEVEL;
+  io_conf.intr_type = GPIO_INTR_DISABLE;
   io_conf.pin_bit_mask = (1ULL << BUTTON_1) | (1ULL << BUTTON_2) | (1ULL << BUTTON_3);
   io_conf.mode = GPIO_MODE_INPUT;
   io_conf.pull_down_en = GPIO_PULLDOWN_ENABLE;
@@ -66,6 +73,10 @@ bool FED4::initializeButtons()
 // Checks if feed button is held and dispenses test pellet after 1 second
 void FED4::checkButton1()
 {
+  if (!wakeButtonActions)
+  {
+    return;
+  }
   int holdTime = 0;
   while (digitalRead(BUTTON_1) == 1)
   {
@@ -85,6 +96,10 @@ void FED4::checkButton1()
 // Checks if reset button is held and performs device reset after 1 second
 void FED4::checkButton2()
 {
+  if (!wakeButtonActions)
+  {
+    return;
+  }
   int holdTime = 0;
   while (digitalRead(BUTTON_2) == 1)
   {
@@ -104,6 +119,10 @@ void FED4::checkButton2()
 // Checks if Button 3 is held for silence toggle (500ms) or menu (1500ms)
 void FED4::checkButton3()
 {
+  if (!wakeButtonActions)
+  {
+    return;
+  }
   int holdTime = 0;
 
   while (digitalRead(BUTTON_3) == 1)

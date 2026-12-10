@@ -985,6 +985,218 @@ bool FED4::logTouch(const char *rowType) { (void)rowType; return false; }
 
 #endif // FED4_ENABLE_TOUCH_LOG
 
+#if FED4_PELLET_TEST
+
+static const char *fed4DriveModeName(FedDriveMode mode)
+{
+    switch (mode)
+    {
+    case FedDriveMode::Wave1Coil:
+        return "Wave1Coil";
+    case FedDriveMode::Half:
+        return "Half";
+    default:
+        return "Full2Coil";
+    }
+}
+
+static const char *fed4DispenseDirName(FedDispenseDir dir)
+{
+    switch (dir)
+    {
+    case FedDispenseDir::CCW:
+        return "CCW";
+    case FedDispenseDir::AlternatePerPellet:
+        return "Alternate";
+    case FedDispenseDir::Rock:
+        return "Rock";
+    default:
+        return "CW";
+    }
+}
+
+static void fed4JamModeName(const FedDispenseConfig &cfg, char *out, size_t n)
+{
+    if (!cfg.minorJam && !cfg.vibrateJam && !cfg.reverseOnStall)
+    {
+        snprintf(out, n, "none");
+        return;
+    }
+    snprintf(out, n, "%s%s%s",
+             cfg.minorJam ? "minor" : "",
+             cfg.vibrateJam ? (cfg.minorJam ? "+vibrate" : "vibrate") : "",
+             cfg.reverseOnStall ? ((cfg.minorJam || cfg.vibrateJam) ? "+reverse" : "reverse") : "");
+}
+
+bool FED4::createPelletLogFile()
+{
+    pelletLogAvailable = false;
+    pelletFilename[0] = '\0';
+
+    if (!sdCardAvailable || filename[0] == '\0')
+    {
+        Serial.println("Pellet log: no behavioral log file — pellet logging disabled");
+        return false;
+    }
+
+    const size_t baseLen = strlen(filename);
+    const size_t extLen = 4; // ".CSV"
+    if (baseLen <= extLen || baseLen - extLen + 6 >= sizeof(pelletFilename))
+    {
+        Serial.println("Pellet log: cannot derive pellet filename");
+        return false;
+    }
+    memcpy(pelletFilename, filename, baseLen - extLen);
+    strcpy(pelletFilename + (baseLen - extLen), "_P.CSV");
+
+    SPI.setBitOrder(MSBFIRST);
+    digitalWrite(SD_CS, LOW);
+
+    if (SD.exists(pelletFilename))
+    {
+        SD.remove(pelletFilename);
+        delay(10);
+    }
+
+    File pelletFile = SD.open(pelletFilename, FILE_WRITE);
+    if (!pelletFile)
+    {
+        digitalWrite(SD_CS, HIGH);
+        Serial.print("WARNING: Failed to create pellet log file: ");
+        Serial.println(pelletFilename);
+        pelletFilename[0] = '\0';
+        reclaimSpiForDisplay();
+        return false;
+    }
+
+    pelletFile.print("DateTime,ElapsedSeconds,RunId,Preset,HopperHoles,DriveMode,StepUs,Direction,");
+    pelletFile.print("PauseEvery,PauseMs,ChunkGapMs,StepsPerChunk,RockFwd,RockBack,StallSteps,ReverseSteps,JamMode,RowType,");
+    pelletFile.print("PelletIdx,IsrTotal,DropsThisCycle,StepsToPellet,MotorOnMs,CycleMs,Reversals,MinorJams,Vibrates,HardFails,Aborted,");
+    pelletFile.println("Temperature,Humidity,Pressure,GasResistance,Lux,White,BatteryVoltage,BatteryPercent");
+
+    pelletFile.flush();
+    if (pelletFile.getWriteError())
+    {
+        Serial.print("WARNING: Failed to write pellet log header: ");
+        Serial.println(pelletFilename);
+        pelletFile.close();
+        SD.remove(pelletFilename);
+        digitalWrite(SD_CS, HIGH);
+        pelletFilename[0] = '\0';
+        reclaimSpiForDisplay();
+        return false;
+    }
+
+    pelletFile.close();
+    digitalWrite(SD_CS, HIGH);
+    delay(10);
+    reclaimSpiForDisplay();
+
+    pelletLogAvailable = true;
+    Serial.print("New pellet log created: ");
+    Serial.println(pelletFilename);
+    return true;
+}
+
+bool FED4::logPelletRow(const char *rowType, const char *preset, uint16_t runId,
+                        const FedPelletResult &result)
+{
+    if (!sdCardAvailable || !pelletLogAvailable || pelletFilename[0] == '\0')
+    {
+        return false;
+    }
+
+    char jam[32];
+    fed4JamModeName(dispenseCfg, jam, sizeof(jam));
+
+    SPI.setBitOrder(MSBFIRST);
+    DateTime now = rtc.now();
+    const float currentSeconds = round((millis() / 1000.000f) * 1000) / 1000.0f;
+
+    digitalWrite(SD_CS, LOW);
+
+    File pelletFile;
+    const unsigned long timeout = millis() + 500;
+    do
+    {
+        pelletFile = SD.open(pelletFilename, FILE_APPEND);
+        if (!pelletFile)
+        {
+            delay(10);
+        }
+    } while (!pelletFile && millis() < timeout);
+
+    if (!pelletFile)
+    {
+        Serial.print("WARNING: pellet log unavailable, disabling: ");
+        Serial.println(pelletFilename);
+        pelletLogAvailable = false;
+        digitalWrite(SD_CS, HIGH);
+        reclaimSpiForDisplay();
+        return false;
+    }
+
+    pelletFile.printf("%04d-%02d-%02d %02d:%02d:%02d,%.3f,%u,%s,%u,%s,%lu,%s,",
+                      now.year(), now.month(), now.day(),
+                      now.hour(), now.minute(), now.second(),
+                      currentSeconds,
+                      (unsigned)runId,
+                      preset ? preset : "",
+                      (unsigned)dispenseCfg.hopperHoles,
+                      fed4DriveModeName(dispenseCfg.driveMode),
+                      (unsigned long)dispenseCfg.stepUs,
+                      fed4DispenseDirName(dispenseCfg.direction));
+
+    pelletFile.printf("%u,%lu,%u,%u,%u,%u,%u,%u,%s,%s,",
+                      (unsigned)dispenseCfg.pauseEveryTurns,
+                      (unsigned long)dispenseCfg.pauseMs,
+                      (unsigned)dispenseCfg.chunkGapMs,
+                      (unsigned)dispenseCfg.stepsPerChunk,
+                      (unsigned)dispenseCfg.rockForward,
+                      (unsigned)dispenseCfg.rockBack,
+                      (unsigned)dispenseCfg.stallSteps,
+                      (unsigned)dispenseCfg.reverseSteps,
+                      jam,
+                      rowType ? rowType : "");
+
+    pelletFile.printf("%u,%lu,%u,%lu,%lu,%lu,%u,%u,%u,%u,%u,",
+                      (unsigned)result.pelletIdx,
+                      (unsigned long)result.isrTotal,
+                      (unsigned)result.dropsThisCycle,
+                      (unsigned long)result.stepsToPellet,
+                      (unsigned long)result.motorOnMs,
+                      (unsigned long)result.cycleMs,
+                      (unsigned)result.reversals,
+                      (unsigned)result.minorJams,
+                      (unsigned)result.vibrates,
+                      (unsigned)result.hardFails,
+                      (unsigned)result.aborted);
+
+    pelletFile.printf("%.1f,%.1f,%.1f,%.1f,%.3f,%.3f,%.2f,%.2f\n",
+                      temperature, humidity, pressure, gasResistance, lux, white,
+                      cellVoltage, cellPercent);
+
+    pelletFile.flush();
+    if (pelletFile.getWriteError())
+    {
+        Serial.print("WARNING: Failed to write pellet log row: ");
+        Serial.println(rowType ? rowType : "");
+        pelletFile.clearWriteError();
+        pelletFile.close();
+        pelletLogAvailable = false;
+        digitalWrite(SD_CS, HIGH);
+        reclaimSpiForDisplay();
+        return false;
+    }
+
+    pelletFile.close();
+    digitalWrite(SD_CS, HIGH);
+    reclaimSpiForDisplay();
+    return true;
+}
+
+#endif // FED4_PELLET_TEST
+
 /**
  * Retrieves a value from the meta.json configuration file
  *

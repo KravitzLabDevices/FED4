@@ -328,6 +328,9 @@ bool FED4::begin(const char *programName)
     // Photogates are on PSV2 rail - configure direct GPIO
     pinMode(PHOTOGATE_1, INPUT_PULLUP);
     pinMode(PHOTOGATE_4, INPUT_PULLUP);
+#if FED4_PELLET_TEST
+    attachPelletTestIsr();
+#endif
     // TRRS pins (always-on rail) - pulled up so they read HIGH when nothing is connected
     pinMode(AUDIO_TRRS_1, INPUT_PULLUP);
     pinMode(AUDIO_TRRS_2, INPUT_PULLUP);
@@ -527,13 +530,16 @@ bool FED4::begin(const char *programName)
             sdCardAvailable = false;
             handleSDCardError();
         }
-#if FED4_ENABLE_TOUCH_LOG
         else
         {
+#if FED4_ENABLE_TOUCH_LOG
             // Shares createLogFile()'s file number: <base>_T.CSV
             createTouchLogFile();
-        }
 #endif
+#if FED4_PELLET_TEST
+            createPelletLogFile();
+#endif
+        }
     }
 
     // Only pull JSON data from SD card if it's available

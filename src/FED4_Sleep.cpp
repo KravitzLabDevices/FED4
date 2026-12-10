@@ -454,8 +454,11 @@ void FED4::wakeUp()
     fed4PokeTimingMark(FED4_POKE_T_CAPTURE_DONE);
   }
 
-  if (lastWakeSource == FedWakeSource::Button ||
-      (wakeCause == ESP_SLEEP_WAKEUP_GPIO && !interruptPending()))
+  // wakeButtonActions is false while a sketch owns the three buttons.
+  // Leaving this on makes a 1 s hold of the middle button call esp_restart().
+  if (wakeButtonActions &&
+      (lastWakeSource == FedWakeSource::Button ||
+       (wakeCause == ESP_SLEEP_WAKEUP_GPIO && !interruptPending())))
   {
     checkButton1();
     checkButton2();

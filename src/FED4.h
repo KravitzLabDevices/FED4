@@ -70,6 +70,14 @@ class DateTime;
 #define FED4_ENABLE_TOUCH_LOG 0
 #endif
 
+// Pellet-dispense efficiency tests (drop-through counter, coil modes, _P.CSV).
+// This branch sets the default to 1 so FED4-PelletDispenseTest links.
+// Production default is 0. Do not merge this branch while the default is 1.
+// A #define in the .ino does NOT reach library sources under Arduino IDE.
+#ifndef FED4_PELLET_TEST
+#define FED4_PELLET_TEST 1
+#endif
+
 // Board Version: v1.7 (hardware)
 #define FED4_BOARD_VERSION_STR "1.7.0"
 
@@ -135,6 +143,94 @@ struct FedEvent
     uint8_t button = 0; // 1/2/3 when Button
 };
 
+#if FED4_PELLET_TEST
+/** Coil energizing. Full2Coil matches Arduino Stepper (two phases). Wave1Coil is one phase. */
+enum class FedDriveMode : uint8_t
+{
+    Full2Coil = 0,
+    Wave1Coil = 1,
+    Half = 2
+};
+
+/**
+ * CW is the same shaft direction as stepper.step(+).
+ * Rock: rockForward steps CW, then rockBack steps CCW, repeating.
+ */
+enum class FedDispenseDir : uint8_t
+{
+    CW = 0,
+    CCW = 1,
+    AlternatePerPellet = 2,
+    Rock = 3
+};
+
+/** One dispense-test cycle, or a run summary (see logPelletRow). */
+struct FedPelletResult
+{
+    uint16_t pelletIdx = 0;
+    uint32_t isrTotal = 0;
+    uint16_t dropsThisCycle = 0;
+    uint32_t stepsToPellet = 0;
+    uint32_t motorOnMs = 0;
+    uint32_t cycleMs = 0;
+    uint16_t reversals = 0;
+    uint16_t minorJams = 0;
+    uint16_t vibrates = 0;
+    uint16_t hardFails = 0; // 0/1 on a Pellet row; count on RunSummary
+    uint16_t aborted = 0;
+};
+
+/**
+ * Settings for dispenseTestPellet(). Defaults reproduce today's dispense()
+ * (10-step chunks, 2 ms gap, 1 s coil-off pause every 25 turns, CW, jam clears).
+ * stepUs is the dwell after each sequencer state. Half-step has twice as many
+ * states per revolution, so halve stepUs to keep the same shaft speed.
+ */
+struct FedDispenseConfig
+{
+    FedDriveMode driveMode = FedDriveMode::Full2Coil;
+    uint32_t stepUs = 4900;
+    uint16_t stepsPerChunk = 10;
+    uint16_t chunkGapMs = 2;
+    uint16_t pauseEveryTurns = 25;
+    uint32_t pauseMs = 1000;
+    FedDispenseDir direction = FedDispenseDir::CW;
+    bool minorJam = true;
+    bool vibrateJam = true;
+    bool reverseOnStall = false;
+    uint16_t stallSteps = 400;
+    uint16_t reverseSteps = 80;
+    uint16_t rockForward = 40;
+    uint16_t rockBack = 10;
+    uint16_t hardFailTurns = 2000;
+    uint8_t hopperHoles = 8;
+    int8_t markerPin = AUDIO_TRRS_1; // HIGH while coils are energized; -1 disables
+    uint16_t isrDebounceMs = 4;
+    /** When false, BUTTON_1 cannot abort a test dispense or fake a pellet in feed(). */
+    bool ignoreButtons = true;
+};
+
+enum class FedPelletRunKind : uint8_t
+{
+    Dispense = 0,
+    StepLoss = 1,
+    Realism = 2,
+    Idle = 3
+};
+
+/** One self-starting bench run. Defaults match today's dispense(). */
+struct FedPelletRunRequest
+{
+    const char *preset = "T0";
+    FedPelletRunKind kind = FedPelletRunKind::Dispense;
+    uint16_t count = 100;          // pellets, or seconds when kind is Idle
+    uint16_t gapMs = 400;
+    uint16_t countdownSec = 8;     // unplug USB / arm the meter before motion
+    uint16_t stepLossPauseSec = 5; // look at the hopper mark between T2a moves
+    FedDispenseConfig config;
+};
+#endif
+
 // current very public-oriented, consider pushing some to private
 class FED4 : public Adafruit_GFX
 {
@@ -165,6 +261,13 @@ public:
     bool logVital();
 
     // Button functions
+    /**
+     * When false, a button wake does not run checkButton1/2/3.
+     * checkButton2() restarts the chip after a 1 s hold. checkButton3()
+     * opens a menu that restarts on exit. The pellet menu sets this false
+     * and reads the pins itself, so a press cannot reset the device.
+     */
+    bool wakeButtonActions = true;
     bool initializeButtons();
     static void IRAM_ATTR onButton1WakeUp();
     static void IRAM_ATTR onButton2WakeUp();
@@ -248,6 +351,44 @@ public:
     void minorJamClear();
     void vibrateJamClear();
     void jammed();
+
+#if FED4_PELLET_TEST
+    FedDispenseConfig dispenseCfg;
+    /** Marker pin, debounce, and phase reset. Call once before a run. */
+    void prepareDispenseTest();
+    /** FALLING edge on PHOTOGATE_1 (beam blocked). Also called from begin(). */
+    void attachPelletTestIsr();
+    void resetPelletIsr();
+    uint32_t pelletIsrTotal() const;
+    /**
+     * Positive steps are CW (stepper.step(+)). Leaves coils energized and the
+     * marker HIGH. Returns the signed count of steps actually taken.
+     * stopOnPellet ends the move when the drop counter increases.
+     */
+    int32_t stepMotor(int32_t steps, bool stopOnPellet = false);
+    /**
+     * Step distances in the configs are for an 8-hole disk (~25 chunks of 10
+     * steps per pellet). A 16-hole disk is half that angle; using the 8-hole
+     * distance drops two pellets. Returns steps * 8 / hopperHoles, at least 1.
+     */
+    int32_t hopperScaledSteps(int32_t steps) const;
+    /** Halve chunk, rock, stall, and reverse distances when hopperHoles > 8. Once per run. */
+    void scaleHopperMotion();
+    /**
+     * Drop-through dispense: runs until PHOTOGATE_1 counts a pellet, the hard-fail
+     * turn limit is hit, or BUTTON_1 is pressed. Does not use the well monitor.
+     */
+    bool dispenseTestPellet(FedPelletResult &out);
+    /**
+     * Run one pellet-current test. A new button press stops it.
+     * pelletRunStopped is true when a press ended the run.
+     * Pins that are already high when the run starts are ignored.
+     */
+    void runPelletTest(const FedPelletRunRequest &request);
+    void armPelletStopWatch();
+    bool pelletStopRequested();
+    bool pelletRunStopped = false;
+#endif
 
     // Timeout functionality (defined in FED4_Timeout.cpp)
     void timeout(uint16_t min, uint16_t max);
@@ -370,6 +511,18 @@ public:
     bool createMetaJson();
     bool createLogFile();
     bool logData(const String &newEvent = "");
+
+#if FED4_PELLET_TEST
+    /** <base>_P.CSV next to the behavioral log. Schema is independent of the main CSV. */
+    bool createPelletLogFile();
+    /**
+     * rowType: RunStart | Pellet | RunSummary | StepCheck | Idle.
+     * HardFails/Aborted are 0/1 on Pellet rows and counts on RunSummary.
+     */
+    bool logPelletRow(const char *rowType, const char *preset, uint16_t runId,
+                      const FedPelletResult &result);
+    bool isPelletLogAvailable() const { return pelletLogAvailable; }
+#endif
 
     // Touch diagnostic log (FED4_ENABLE_TOUCH_LOG; separate <base>_T.CSV file so
     // the behavioral CSV schema and downstream tooling stay untouched).
@@ -682,6 +835,17 @@ private:
 
     // Shared SPI: after SD, restore 1 MHz / LSBFIRST / CS idle for MIP
     void reclaimSpiForDisplay();
+
+#if FED4_PELLET_TEST
+    bool pelletLogAvailable = false;
+    char pelletFilename[40] = {0};
+    int16_t motorPhase = 0;
+    bool markerArmed = false;
+    uint16_t pelletTestIndex = 0;
+    uint32_t rockCursor = 0;
+    void applyMotorCoils();
+    int8_t testTravelSign() const;
+#endif
 };
 
 // Standard ASCII 5x7 font
