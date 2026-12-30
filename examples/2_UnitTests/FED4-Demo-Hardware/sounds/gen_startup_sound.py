@@ -38,12 +38,29 @@ def to_wav(src: Path) -> Path:
     return tmp
 
 
+def peak_normalize(vals: tuple[int, ...]) -> list[int]:
+    peak = max((abs(v) for v in vals), default=0)
+    if peak == 0:
+        return list(vals)
+    gain = 32767 / peak
+    out = []
+    for v in vals:
+        s = int(round(v * gain))
+        if s > 32767:
+            s = 32767
+        elif s < -32768:
+            s = -32768
+        out.append(s)
+    return out
+
+
 def emit_header(pcm: bytes, rate: int, out: Path) -> None:
     samples = len(pcm) // 2
-    vals = struct.unpack("<" + "h" * samples, pcm)
+    vals = peak_normalize(struct.unpack("<" + "h" * samples, pcm))
     per_line = 12
     with out.open("w") as h:
         h.write("// Auto-generated — do not edit by hand.\n")
+        h.write("// Peak-normalized to 16-bit full scale.\n")
         h.write("// python3 sounds/gen_startup_sound.py <source.mp3|wav>\n\n")
         h.write("#pragma once\n\n")
         h.write("#include <Arduino.h>\n\n")

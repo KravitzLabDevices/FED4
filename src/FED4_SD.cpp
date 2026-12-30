@@ -1,8 +1,45 @@
 #include "FED4.h"
+#include <cctype>
 
 // This chip does not like SPI.beginTransaction(SPISettings(SHARPMEM_SPI_FREQ, LSBFIRST, SPI_MODE0));
 // SPI will stop working. The display can operate on SPI_MODE0, just LSBFIRST.
 // So we need to set the bit order to MSBFIRST for SD operations.
+
+// Parse FED4_<id>_<YYYYMMDD>_<NN>.CSV (not _T.CSV). Returns NN 0-99 or -1.
+static int fed4LogFileIndex(const char *name, const char *idStr, int year, int month, int day)
+{
+    if (name == nullptr || idStr == nullptr)
+    {
+        return -1;
+    }
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+
+    char expect[28];
+    snprintf(expect, sizeof(expect), "FED4_%s_%04d%02d%02d_", idStr, year, month, day);
+    const size_t prefixLen = strlen(expect);
+    if (strncasecmp(base, expect, prefixLen) != 0)
+    {
+        return -1;
+    }
+
+    const char *nn = base + prefixLen;
+    if (!isdigit((unsigned char)nn[0]) || !isdigit((unsigned char)nn[1]))
+    {
+        return -1;
+    }
+    if (nn[2] != '.')
+    {
+        return -1; // rejects _T.CSV and other suffixes
+    }
+    if (strncasecmp(nn + 2, ".CSV", 4) != 0 || nn[6] != '\0')
+    {
+        return -1;
+    }
+
+    int idx = (nn[0] - '0') * 10 + (nn[1] - '0');
+    return (idx >= 0 && idx <= 99) ? idx : -1;
+}
 
 /********************************************************
  * SD Card Functions
@@ -180,10 +217,12 @@ bool FED4::createLogFile()
         mouseIdValue = 0;
     }
     snprintf(idStr, sizeof(idStr), "%04d", mouseIdValue);
-    char baseFilename[50];
+    char baseFilename[50] = {0};
     int fileNumber = -1; // Use -1 to indicate "not found yet"
     int incompleteFileNumber = -1; // Track any incomplete file we find
-    
+    bool slotUsed[100] = {false};
+    size_t slotSize[100] = {0};
+
     // Helper to display filename - we'll call this as soon as we know the file number
     // This shows the filename during file creation, making it visible longer
 
@@ -191,79 +230,116 @@ bool FED4::createLogFile()
     SPI.setBitOrder(MSBFIRST);
     digitalWrite(SD_CS, LOW);
 
-    // First, scan backwards from 99 to find the highest existing file number
-    // This is much faster when there are many files - we find the end quickly
+    // One directory walk — SD.exists() per index walked the FAT root up to 100 times.
     int highestExisting = -1;
-    for (int i = 99; i >= 0; i--) {
-        snprintf(baseFilename, sizeof(baseFilename), "/FED4_%s_%04d%02d%02d_%02d.CSV",
-                 idStr, now.year(), now.month(), now.day(), i);
-        
-        if (SD.exists(baseFilename)) {
-            highestExisting = i;
-            break; // Found the highest existing file
+    File root = SD.open("/");
+    if (root && root.isDirectory())
+    {
+        File entry = root.openNextFile();
+        while (entry)
+        {
+            if (!entry.isDirectory())
+            {
+                int idx = fed4LogFileIndex(entry.name(), idStr, now.year(), now.month(), now.day());
+                if (idx >= 0)
+                {
+                    slotUsed[idx] = true;
+                    slotSize[idx] = entry.size();
+                    if (idx > highestExisting)
+                    {
+                        highestExisting = idx;
+                    }
+                }
+            }
+            entry.close();
+            entry = root.openNextFile();
+        }
+        root.close();
+    }
+    else
+    {
+        if (root)
+        {
+            root.close();
+        }
+        Serial.println("WARNING: Could not list SD root; falling back to index scan");
+        for (int i = 0; i < 100; i++)
+        {
+            snprintf(baseFilename, sizeof(baseFilename), "/FED4_%s_%04d%02d%02d_%02d.CSV",
+                     idStr, now.year(), now.month(), now.day(), i);
+            if (SD.exists(baseFilename))
+            {
+                slotUsed[i] = true;
+                highestExisting = i;
+            }
         }
     }
 
-    // Now search forward from highestExisting+1 (or 0 if none found) for a free slot
-    // Also check files for incomplete ones we can reuse
-    int searchStart = (highestExisting >= 0) ? highestExisting + 1 : 0;
-    int searchEnd = 100;
-    
-    // Check for incomplete files while searching
-    for (int i = searchStart; i < searchEnd; i++) {
-        snprintf(baseFilename, sizeof(baseFilename), "/FED4_%s_%04d%02d%02d_%02d.CSV",
-                 idStr, now.year(), now.month(), now.day(), i);
-        
-        // Check if file exists
-        if (!SD.exists(baseFilename)) {
-            fileNumber = i; // Found a free slot
-            // Display filename immediately so it shows during file creation
-            char displayBuffer[15];
-            int yearLast2 = now.year() % 100;
-            snprintf(displayBuffer, sizeof(displayBuffer), "%02d%02d%02d_%02d.csv",
-                     now.month(), now.day(), yearLast2, fileNumber);
-            displayInitStatus(displayBuffer);
-            break; // Prefer free slot, stop searching
-        }
-        
-        // File exists, check if it's small enough to be incomplete
-        File dataFile = SD.open(baseFilename, FILE_READ);
-        if (!dataFile) {
-            continue;
-        }
-        
-        // Get file size first - much faster than reading entire file
-        size_t fileSize = dataFile.size();
-        dataFile.close();
-        
-        // If file is larger than ~1000 bytes, it definitely has more than 5 lines, skip it
-        // (CSV header + 5 data lines would be ~400-600 bytes typically)
-        if (fileSize > 1000) {
-            continue;
-        }
-        
-        // File is small, check line count to see if it's incomplete
-        dataFile = SD.open(baseFilename, FILE_READ);
-        if (!dataFile) {
-            continue;
-        }
-        
-        int lineCount = 0;
-        while (dataFile.available()) {
-            if (dataFile.read() == '\n') {
-                lineCount++;
-            }
-        }
-        dataFile.close();
-                
-        if (lineCount <= 5) {
-            // Found an incomplete file - remember it but keep searching for a free slot
-            if (incompleteFileNumber < 0) {
-                incompleteFileNumber = i;
+    // Prefer highest+1 (same numbering as the old reverse scan). Fill a hole only
+    // when 99 is already taken so a present _99 cannot force overwrite of _00.
+    if (highestExisting < 99)
+    {
+        fileNumber = highestExisting + 1; // -1 → 00 on a fresh day
+    }
+    else
+    {
+        for (int i = 0; i < 100; i++)
+        {
+            if (!slotUsed[i])
+            {
+                fileNumber = i;
+                break;
             }
         }
     }
-    
+
+    if (fileNumber >= 0)
+    {
+        char displayBuffer[15];
+        int yearLast2 = now.year() % 100;
+        snprintf(displayBuffer, sizeof(displayBuffer), "%02d%02d%02d_%02d.csv",
+                 now.month(), now.day(), yearLast2, fileNumber);
+        displayInitStatus(displayBuffer);
+    }
+    else
+    {
+        // All 00-99 occupied: reuse the lowest incomplete file (header + ≤5 lines)
+        for (int i = 0; i < 100; i++)
+        {
+            if (slotSize[i] > 1000)
+            {
+                continue;
+            }
+            snprintf(baseFilename, sizeof(baseFilename), "/FED4_%s_%04d%02d%02d_%02d.CSV",
+                     idStr, now.year(), now.month(), now.day(), i);
+            File dataFile = SD.open(baseFilename, FILE_READ);
+            if (!dataFile)
+            {
+                continue;
+            }
+            size_t fileSize = dataFile.size();
+            if (fileSize > 1000)
+            {
+                dataFile.close();
+                continue;
+            }
+            int lineCount = 0;
+            while (dataFile.available())
+            {
+                if (dataFile.read() == '\n')
+                {
+                    lineCount++;
+                }
+            }
+            dataFile.close();
+            if (lineCount <= 5)
+            {
+                incompleteFileNumber = i;
+                break;
+            }
+        }
+    }
+
     // Use incomplete file if we didn't find a free slot
     if (fileNumber < 0 && incompleteFileNumber >= 0) {
         fileNumber = incompleteFileNumber;
@@ -307,6 +383,9 @@ bool FED4::createLogFile()
                  now.month(), now.day(), yearLast2, fileNumber);
         displayInitStatus(displayBuffer);
     }
+
+    snprintf(baseFilename, sizeof(baseFilename), "/FED4_%s_%04d%02d%02d_%02d.CSV",
+             idStr, now.year(), now.month(), now.day(), fileNumber);
 
     digitalWrite(SD_CS, HIGH); // Deselect after file checks
 
